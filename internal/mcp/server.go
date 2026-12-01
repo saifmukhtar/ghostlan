@@ -1,0 +1,686 @@
+package mcpserver
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/saifmukhtar/ghostlan"
+	"github.com/saifmukhtar/ghostlan/internal/gui"
+	glnet "github.com/saifmukhtar/ghostlan/internal/net"
+	"github.com/saifmukhtar/ghostlan/internal/proc"
+	"github.com/saifmukhtar/ghostlan/internal/state"
+)
+
+// NewServer creates and configures the ghostlan MCP server with all tools.
+func NewServer() *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{
+		Name:    "ghostlan",
+		Version: "0.1.0",
+	}, &mcp.ServerOptions{
+		Instructions: "ghostlan creates 1..N isolated virtual PCs ('ghosts') on a named Linux virtual LAN with tc netem fault injection, optional --nat internet access, and per-ghost headless Xvfb GUI control. Read resource ghostlan://readme for full CLI/MCP docs and FAQs.",
+	})
+
+	s.AddResource(&mcp.Resource{
+		URI:         "ghostlan://readme",
+		Name:        "ghostlan-readme",
+		Description: "Complete ghostlan documentation, command reference, and FAQs",
+		MIMEType:    "text/markdown",
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{
+				{
+					URI:      req.Params.URI,
+					MIMEType: "text/markdown",
+					Text:     ghostlan.Readme,
+				},
+			},
+		}, nil
+	})
+
+	registerLanTools(s)
+	registerProcTools(s)
+	registerNetTools(s)
+	registerGUITools(s)
+	return s
+}
+
+// ServeStdio runs the MCP server over stdin/stdout JSON-RPC.
+func ServeStdio(ctx context.Context) error {
+	return NewServer().Run(ctx, &mcp.StdioTransport{})
+}
+
+// HTTPOptions configures the Streamable HTTP MCP listener.
+type HTTPOptions struct {
+	Addr        string
+	Token       string
+	AllowRemote bool
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isAllowedOrigin(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	h := u.Hostname()
+	return strings.EqualFold(h, "localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+func httpSecurityMiddleware(token string, next http.Handler) http.Handler {
+	expected := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedOrigin(r.Header.Get("Origin")) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		auth := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(auth, expected) != 1 {
+			http.Error(w, "unauthorized: missing or invalid bearer token", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ServeHTTP runs the MCP server over Streamable HTTP with loopback enforcement,
+// Origin validation, and Bearer token authentication.
+func ServeHTTP(ctx context.Context, opts HTTPOptions) error {
+	if !opts.AllowRemote && !isLoopbackAddr(opts.Addr) {
+		return fmt.Errorf("refusing non-loopback --http address %q without --allow-remote", opts.Addr)
+	}
+	token := opts.Token
+	if token == "" {
+		token = os.Getenv("GHOSTLAN_MCP_TOKEN")
+	}
+	if token == "" {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			return fmt.Errorf("generate auth token: %w", err)
+		}
+		token = hex.EncodeToString(buf)
+		fmt.Fprintf(os.Stderr, "ghostlan MCP HTTP bearer token: %s\n", token)
+	}
+
+	srv := NewServer()
+	handler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
+		return srv
+	}, nil)
+
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", httpSecurityMiddleware(token, handler))
+	mux.Handle("/", httpSecurityMiddleware(token, handler))
+
+	httpSrv := &http.Server{
+		Addr:              opts.Addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Fprintf(os.Stderr, "ghostlan MCP HTTP server listening on http://%s/mcp\n", opts.Addr)
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return httpSrv.Shutdown(shutCtx)
+	case err := <-errCh:
+		return err
+	}
+}
+
+// --- LAN Tools ---
+
+type lsIn struct{}
+type lsOut struct {
+	LANs []*state.LanState `json:"lans"`
+}
+
+type upIn struct {
+	LAN       string   `json:"lan" jsonschema:"Name of the virtual LAN (e.g. openavx-test)"`
+	Ghosts    []string `json:"ghosts,omitempty" jsonschema:"Optional custom ghost names (e.g. ['tx','rx'])"`
+	Count     int      `json:"count,omitempty" jsonschema:"Number of ghosts to create if ghosts is omitted (defaults to 2)"`
+	NAT       bool     `json:"nat,omitempty" jsonschema:"Enable NAT internet access and DNS"`
+	GUI       bool     `json:"gui,omitempty" jsonschema:"Start an isolated Xvfb virtual display per ghost"`
+	AudioNull bool     `json:"audio_null,omitempty" jsonschema:"Start an isolated per-ghost PipeWire + null audio sink (no host audio bleed)"`
+	Private   bool     `json:"private,omitempty" jsonschema:"Store ghost dirs under $XDG_RUNTIME_DIR/ghostlan (0700) for per-user isolation on shared hosts"`
+	Dir       string   `json:"dir,omitempty" jsonschema:"Custom base directory for ghost dirs (e.g. disk path for large test files)"`
+	Screen    string   `json:"screen,omitempty" jsonschema:"Virtual display resolution (default 1280x720x24)"`
+	LossPct   float64  `json:"loss_pct,omitempty" jsonschema:"Default packet loss % for all ghosts"`
+	DelayMs   uint32   `json:"delay_ms,omitempty" jsonschema:"Default latency in ms for all ghosts"`
+	JitterMs  uint32   `json:"jitter_ms,omitempty" jsonschema:"Default jitter in ms for all ghosts"`
+	RateKbps  uint64   `json:"rate_kbps,omitempty" jsonschema:"Default bandwidth cap in kbps for all ghosts"`
+}
+
+type lanIn struct {
+	LAN string `json:"lan" jsonschema:"Name of the virtual LAN"`
+}
+
+type statusGhost struct {
+	*state.Ghost
+	Stats *glnet.IfaceStats `json:"stats,omitempty"`
+}
+
+type statusOut struct {
+	Name      string                  `json:"name"`
+	Bridge    string                  `json:"bridge"`
+	Subnet    string                  `json:"subnet"`
+	GatewayIP string                  `json:"gateway_ip"`
+	NAT       bool                    `json:"nat"`
+	GUI       bool                    `json:"gui"`
+	Ghosts    map[string]*statusGhost `json:"ghosts"`
+}
+
+type msgOut struct {
+	Message string `json:"message"`
+}
+
+func registerLanTools(s *mcp.Server) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_ls",
+		Description: "List all active virtual LANs and their ghosts",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ lsIn) (*mcp.CallToolResult, lsOut, error) {
+		lans, err := state.List()
+		if err != nil {
+			return nil, lsOut{}, err
+		}
+		sort.Slice(lans, func(i, j int) bool { return lans[i].Name < lans[j].Name })
+		if lans == nil {
+			lans = []*state.LanState{}
+		}
+		return nil, lsOut{LANs: lans}, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_up",
+		Description: "Create a named virtual LAN with 1..N isolated ghosts, optional --nat, --gui (Xvfb), and default netem",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in upIn) (*mcp.CallToolResult, *state.LanState, error) {
+		names := in.Ghosts
+		if len(names) == 0 {
+			n := in.Count
+			if n <= 0 {
+				n = 2
+			}
+			for i := 0; i < n; i++ {
+				names = append(names, fmt.Sprintf("ghost%d", i+1))
+			}
+		}
+		var defNetem *state.NetemConfig
+		if in.LossPct > 0 || in.DelayMs > 0 || in.JitterMs > 0 || in.RateKbps > 0 {
+			defNetem = &state.NetemConfig{
+				LossPct:  in.LossPct,
+				DelayMs:  in.DelayMs,
+				JitterMs: in.JitterMs,
+				RateKbps: in.RateKbps,
+			}
+		}
+		var st *state.LanState
+		err := state.WithLock(in.LAN, func() error {
+			var upErr error
+			st, upErr = glnet.Up(glnet.UpOptions{
+				LanName:      in.LAN,
+				GhostNames:   names,
+				NAT:          in.NAT,
+				GUI:          in.GUI,
+				AudioNull:    in.AudioNull,
+				Private:      in.Private,
+				Dir:          in.Dir,
+				Screen:       in.Screen,
+				DefaultNetem: defNetem,
+				OwnerUID:     os.Getuid(),
+				OwnerGID:     os.Getgid(),
+			})
+			return upErr
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, st, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_status",
+		Description: "Get live status, IPs, displays, netem rules, interface counters, and process states for a LAN",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in lanIn) (*mcp.CallToolResult, statusOut, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, statusOut{}, err
+		}
+		out := statusOut{
+			Name:      st.Name,
+			Bridge:    st.Bridge,
+			Subnet:    st.Subnet,
+			GatewayIP: st.GatewayIP,
+			NAT:       st.NAT,
+			GUI:       st.GUI,
+			Ghosts:    make(map[string]*statusGhost, len(st.Ghosts)),
+		}
+		for name, g := range st.Ghosts {
+			for _, p := range g.Procs {
+				if p.Status == "running" && !proc.IsAlive(p.PID) {
+					p.Status = "exited"
+				}
+			}
+			sg := &statusGhost{Ghost: g}
+			if stats, err := glnet.GhostStats(g); err == nil {
+				sg.Stats = stats
+			}
+			out.Ghosts[name] = sg
+		}
+		return nil, out, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_down",
+		Description: "Stop all processes and displays and tear down a virtual LAN",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in lanIn) (*mcp.CallToolResult, msgOut, error) {
+		var lanNameOut string
+		err := state.WithLock(in.LAN, func() error {
+			st, err := state.Load(in.LAN)
+			if err != nil {
+				return err
+			}
+			lanNameOut = st.Name
+			proc.StopAll(st)
+			return glnet.Down(st)
+		})
+		if err != nil {
+			return nil, msgOut{}, err
+		}
+		return nil, msgOut{Message: fmt.Sprintf("ghostlan %q torn down", lanNameOut)}, nil
+	})
+}
+
+// --- Process Tools ---
+
+type execIn struct {
+	LAN        string            `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost      string            `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	Command    []string          `json:"command" jsonschema:"Command and arguments to execute"`
+	Env        map[string]string `json:"env,omitempty" jsonschema:"Optional environment variable overrides"`
+	TimeoutSec int               `json:"timeout_sec,omitempty" jsonschema:"Timeout in seconds (default 30)"`
+}
+
+type startIn struct {
+	LAN     string            `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost   string            `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	Command []string          `json:"command" jsonschema:"Command and arguments to run in background"`
+	Env     map[string]string `json:"env,omitempty" jsonschema:"Optional environment variable overrides"`
+}
+
+type stopIn struct {
+	LAN    string `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost  string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	ProcID string `json:"proc_id" jsonschema:"Process ID (e.g. proc-1)"`
+}
+
+type logsIn struct {
+	LAN       string `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost     string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	ProcID    string `json:"proc_id,omitempty" jsonschema:"Process ID (optional if ghost has one process)"`
+	Tail      int    `json:"tail,omitempty" jsonschema:"Trailing lines to read (default 100, -1 or 0 for all when filtering)"`
+	SinceLine int    `json:"since_line,omitempty" jsonschema:"Skip the first N lines (1-based offset)"`
+	Filter    string `json:"filter,omitempty" jsonschema:"Case-insensitive regex or substring filter"`
+}
+
+type waitLogIn struct {
+	LAN        string `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost      string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	Pattern    string `json:"pattern" jsonschema:"Case-insensitive regex or substring to wait for"`
+	ProcID     string `json:"proc_id,omitempty" jsonschema:"Process ID (optional if ghost has one process)"`
+	SinceLine  int    `json:"since_line,omitempty" jsonschema:"Only match lines after this 1-based line number"`
+	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Timeout in seconds (default 10)"`
+}
+
+func registerProcTools(s *mcp.Server) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_exec",
+		Description: "Run a one-shot command inside a ghost and capture stdout, stderr, and exit_code",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in execIn) (*mcp.CallToolResult, proc.ExecResult, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, proc.ExecResult{}, err
+		}
+		timeout := 30 * time.Second
+		if in.TimeoutSec > 0 {
+			timeout = time.Duration(in.TimeoutSec) * time.Second
+		}
+		runCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		res, err := proc.ExecCaptureWithEnv(runCtx, st, in.Ghost, in.Command, in.Env)
+		return nil, res, err
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_start",
+		Description: "Start a detached background process inside a ghost",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in startIn) (*mcp.CallToolResult, *state.Proc, error) {
+		var p *state.Proc
+		err := state.WithLock(in.LAN, func() error {
+			st, err := state.Load(in.LAN)
+			if err != nil {
+				return err
+			}
+			p, err = proc.StartWithEnv(st, in.Ghost, in.Command, in.Env)
+			return err
+		})
+		return nil, p, err
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_stop",
+		Description: "Stop a background process inside a ghost",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in stopIn) (*mcp.CallToolResult, msgOut, error) {
+		err := state.WithLock(in.LAN, func() error {
+			st, err := state.Load(in.LAN)
+			if err != nil {
+				return err
+			}
+			return proc.Stop(st, in.Ghost, in.ProcID)
+		})
+		if err != nil {
+			return nil, msgOut{}, err
+		}
+		return nil, msgOut{Message: fmt.Sprintf("stopped %s in %s/%s", in.ProcID, in.LAN, in.Ghost)}, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_logs",
+		Description: "Read stdout/stderr log lines from a background process in a ghost (supports tail, since_line, and regex/substring filter)",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in logsIn) (*mcp.CallToolResult, proc.LogResult, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, proc.LogResult{}, err
+		}
+		tail := in.Tail
+		if tail == 0 && in.Filter == "" && in.SinceLine == 0 {
+			tail = 100
+		}
+		res, err := proc.ReadLogsFiltered(st, in.Ghost, in.ProcID, tail, in.SinceLine, in.Filter)
+		return nil, res, err
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_wait_log",
+		Description: "Poll a ghost's background process log until a line matches pattern or timeout expires",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in waitLogIn) (*mcp.CallToolResult, proc.WaitLogResult, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, proc.WaitLogResult{}, err
+		}
+		timeout := 10 * time.Second
+		if in.TimeoutSec > 0 {
+			timeout = time.Duration(in.TimeoutSec) * time.Second
+		}
+		res, err := proc.WaitLog(ctx, st, in.Ghost, in.ProcID, in.Pattern, in.SinceLine, timeout)
+		return nil, res, err
+	})
+}
+
+// --- Network Fault Tools ---
+
+type netemSetIn struct {
+	LAN          string  `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost        string  `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	LossPct      float64 `json:"loss_pct,omitempty" jsonschema:"Packet loss percentage (0-100)"`
+	DelayMs      uint32  `json:"delay_ms,omitempty" jsonschema:"Added latency in ms"`
+	JitterMs     uint32  `json:"jitter_ms,omitempty" jsonschema:"Latency jitter in ms"`
+	CorruptPct   float64 `json:"corrupt_pct,omitempty" jsonschema:"Packet corruption percentage (0-100)"`
+	DuplicatePct float64 `json:"duplicate_pct,omitempty" jsonschema:"Packet duplication percentage (0-100)"`
+	RateKbps     uint64  `json:"rate_kbps,omitempty" jsonschema:"Bandwidth cap in kbps (0 = unlimited)"`
+}
+
+type ghostIn struct {
+	LAN   string `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+}
+
+type linkIn struct {
+	LAN   string `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	Up    bool   `json:"up" jsonschema:"true to bring link up, false to bring link down"`
+}
+
+func registerNetTools(s *mcp.Server) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_netem_set",
+		Description: "Apply live tc netem packet loss, delay, jitter, corruption, duplication, or bandwidth cap to a ghost",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in netemSetIn) (*mcp.CallToolResult, msgOut, error) {
+		cfg := state.NetemConfig{
+			LossPct:      in.LossPct,
+			DelayMs:      in.DelayMs,
+			JitterMs:     in.JitterMs,
+			CorruptPct:   in.CorruptPct,
+			DuplicatePct: in.DuplicatePct,
+			RateKbps:     in.RateKbps,
+		}
+		err := state.WithLock(in.LAN, func() error {
+			st, err := state.Load(in.LAN)
+			if err != nil {
+				return err
+			}
+			return glnet.SetNetem(st, in.Ghost, cfg)
+		})
+		if err != nil {
+			return nil, msgOut{}, err
+		}
+		return nil, msgOut{Message: fmt.Sprintf("netem applied to %s/%s", in.LAN, in.Ghost)}, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_netem_clear",
+		Description: "Clear active netem impairments from a ghost",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in ghostIn) (*mcp.CallToolResult, msgOut, error) {
+		err := state.WithLock(in.LAN, func() error {
+			st, err := state.Load(in.LAN)
+			if err != nil {
+				return err
+			}
+			return glnet.ClearNetem(st, in.Ghost)
+		})
+		if err != nil {
+			return nil, msgOut{}, err
+		}
+		return nil, msgOut{Message: fmt.Sprintf("netem cleared on %s/%s", in.LAN, in.Ghost)}, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_link",
+		Description: "Simulate Ethernet cable plug/unplug (link up/down) on a ghost",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in linkIn) (*mcp.CallToolResult, msgOut, error) {
+		err := state.WithLock(in.LAN, func() error {
+			st, err := state.Load(in.LAN)
+			if err != nil {
+				return err
+			}
+			return glnet.SetLink(st, in.Ghost, in.Up)
+		})
+		if err != nil {
+			return nil, msgOut{}, err
+		}
+		stateStr := "down"
+		if in.Up {
+			stateStr = "up"
+		}
+		return nil, msgOut{Message: fmt.Sprintf("link %s on %s/%s", stateStr, in.LAN, in.Ghost)}, nil
+	})
+}
+
+// --- GUI Tools ---
+
+type windowsOut struct {
+	Windows []gui.WindowInfo `json:"windows"`
+}
+
+type waitWindowIn struct {
+	LAN        string `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost      string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	Title      string `json:"title" jsonschema:"Window title substring to wait for"`
+	TimeoutSec int    `json:"timeout_sec,omitempty" jsonschema:"Timeout in seconds (default 10)"`
+}
+
+type screenshotIn struct {
+	LAN     string `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost   string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	Window  string `json:"window,omitempty" jsonschema:"Optional window ID or title substring"`
+	OutPath string `json:"out_path,omitempty" jsonschema:"Optional output PNG file path"`
+}
+
+type clickIn struct {
+	LAN    string `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost  string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	X      int    `json:"x" jsonschema:"X coordinate"`
+	Y      int    `json:"y" jsonschema:"Y coordinate"`
+	Button int    `json:"button,omitempty" jsonschema:"Mouse button (1=left, 2=middle, 3=right)"`
+	Double bool   `json:"double,omitempty" jsonschema:"Double-click if true"`
+	Window string `json:"window,omitempty" jsonschema:"Optional window ID or title (coordinates become window-relative)"`
+}
+
+type typeIn struct {
+	LAN    string `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost  string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	Text   string `json:"text" jsonschema:"Text to type"`
+	Window string `json:"window,omitempty" jsonschema:"Optional window ID or title to focus first"`
+}
+
+type keyIn struct {
+	LAN    string `json:"lan" jsonschema:"Name of the virtual LAN"`
+	Ghost  string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+	Key    string `json:"key" jsonschema:"Key or combo (e.g. Return, ctrl+s, Escape)"`
+	Window string `json:"window,omitempty" jsonschema:"Optional window ID or title to focus first"`
+}
+
+func registerGUITools(s *mcp.Server) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_gui_windows",
+		Description: "List visible X11 windows inside a ghost's virtual display",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in ghostIn) (*mcp.CallToolResult, windowsOut, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, windowsOut{}, err
+		}
+		wins, err := gui.Windows(st, in.Ghost)
+		if err != nil {
+			return nil, windowsOut{}, err
+		}
+		return nil, windowsOut{Windows: wins}, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_gui_wait_window",
+		Description: "Wait until a visible window matching title appears in a ghost's virtual display",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in waitWindowIn) (*mcp.CallToolResult, *gui.WindowInfo, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, nil, err
+		}
+		timeout := 10 * time.Second
+		if in.TimeoutSec > 0 {
+			timeout = time.Duration(in.TimeoutSec) * time.Second
+		}
+		win, err := gui.WaitWindow(st, in.Ghost, in.Title, timeout)
+		return nil, win, err
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_gui_screenshot",
+		Description: "Capture a PNG screenshot of a ghost's virtual display (or specific window) and return it as an image",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in screenshotIn) (*mcp.CallToolResult, any, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, nil, err
+		}
+		savedPath, err := gui.Screenshot(st, in.Ghost, in.OutPath, in.Window)
+		if err != nil {
+			return nil, nil, err
+		}
+		imgBytes, err := os.ReadFile(savedPath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read screenshot %s: %w", savedPath, err)
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{
+				&mcp.ImageContent{
+					Data:     imgBytes,
+					MIMEType: "image/png",
+				},
+				&mcp.TextContent{
+					Text: savedPath,
+				},
+			},
+		}, nil, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_gui_click",
+		Description: "Click at coordinates inside a ghost's virtual display",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in clickIn) (*mcp.CallToolResult, msgOut, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, msgOut{}, err
+		}
+		if err := gui.Click(st, in.Ghost, in.X, in.Y, in.Button, in.Double, in.Window); err != nil {
+			return nil, msgOut{}, err
+		}
+		return nil, msgOut{Message: fmt.Sprintf("clicked (%d,%d) in %s/%s", in.X, in.Y, in.LAN, in.Ghost)}, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_gui_type",
+		Description: "Type text into a ghost's virtual display",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in typeIn) (*mcp.CallToolResult, msgOut, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, msgOut{}, err
+		}
+		if err := gui.Type(st, in.Ghost, in.Text, in.Window); err != nil {
+			return nil, msgOut{}, err
+		}
+		return nil, msgOut{Message: fmt.Sprintf("typed text in %s/%s", in.LAN, in.Ghost)}, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_gui_key",
+		Description: "Send a key or key combo (e.g. Return, ctrl+s, Escape) to a ghost's virtual display",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in keyIn) (*mcp.CallToolResult, msgOut, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, msgOut{}, err
+		}
+		if err := gui.Key(st, in.Ghost, in.Key, in.Window); err != nil {
+			return nil, msgOut{}, err
+		}
+		return nil, msgOut{Message: fmt.Sprintf("sent key %q in %s/%s", in.Key, in.LAN, in.Ghost)}, nil
+	})
+}

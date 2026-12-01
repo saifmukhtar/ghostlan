@@ -1,0 +1,9 @@
+# Compiled binary
+/ghostlan
+
+# Temp / backup / test artifacts
+*.bak
+*.tmp
+*.png
+*.log
+coverage.out
