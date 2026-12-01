@@ -115,6 +115,8 @@ go build -o ghostlan ./cmd/ghostlan
 | `ghostlan netem clear <lan> <ghost>` | Remove active `netem` impairments from the ghost. |
 | `ghostlan link up <lan> <ghost>` | Bring the ghost's `eth0` interface up. |
 | `ghostlan link down <lan> <ghost>` | Bring the ghost's `eth0` interface down (100% disconnect without killing processes). |
+| `ghostlan capture start <lan> <ghost> [out.pcap] [--duration 5] [--max-packets 2000]` | Capture live packets on the ghost's host-side `veth` into a `.pcap` file (requires `CAP_NET_RAW`). |
+| `ghostlan capture inspect <pcap-file> [--filter "..."] [--limit 50] [--json]` | Summarize `.pcap` counts and decode packets via `tcpdump -r`. |
 
 ### Virtual X11 Display (`--gui`)
 | Command | What it does |
@@ -125,6 +127,13 @@ go build -o ghostlan ./cmd/ghostlan
 | `ghostlan gui click <lan> <ghost> <x> <y> [--button 1] [--double] [--window id\|title]` | Click at coordinates (screen-relative or window-relative). |
 | `ghostlan gui type <lan> <ghost> <text> [--window id\|title]` | Type text into the ghost's display or target window. |
 | `ghostlan gui key <lan> <ghost> <key> [--window id\|title]` | Send a key or combo (e.g., `Return`, `ctrl+s`, `Escape`). |
+| `ghostlan gui record <lan> <ghost> [out.mp4] [--duration 3]` | Record a short MP4 video (and audio if `--audio-null`) of the ghost's virtual screen (`ffmpeg`). |
+| `ghostlan gui motion <lan> <ghost> [--interval 500] [--json]` | Compare two spaced frames to verify video motion vs frozen screen. |
+
+### Isolated Audio (`--audio-null`)
+| Command | What it does |
+|---|---|
+| `ghostlan audio check <lan> <ghost> [--duration 2] [--json]` | Sample `ghostlan_sink.monitor` via `ffmpeg volumedetect` to measure dB levels and detect silence. |
 
 ---
 
@@ -151,21 +160,33 @@ Add to your MCP client config (Claude Desktop, Claude Code, Cursor, Antigravity,
 ```
 *(Always bind to `127.0.0.1`, never `0.0.0.0`, since `ghostlan` holds network capabilities.)*
 
-### Available MCP Tools (18)
-- **LAN:** `ghostlan_ls`, `ghostlan_up`, `ghostlan_status`, `ghostlan_down`
+### Available MCP Tools (24)
+- **Diagnostics & LAN:** `ghostlan_doctor`, `ghostlan_ls`, `ghostlan_up`, `ghostlan_status`, `ghostlan_down`
 - **Processes:** `ghostlan_exec`, `ghostlan_start`, `ghostlan_stop`, `ghostlan_logs`, `ghostlan_wait_log`
-- **Network:** `ghostlan_netem_set`, `ghostlan_netem_clear`, `ghostlan_link`
-- **GUI:** `ghostlan_gui_windows`, `ghostlan_gui_wait_window`, `ghostlan_gui_screenshot` *(returns native PNG `ImageContent` + path, optional `out_path`)*, `ghostlan_gui_click`, `ghostlan_gui_type`, `ghostlan_gui_key`
+- **Network & Capture:** `ghostlan_netem_set`, `ghostlan_netem_clear`, `ghostlan_link`, `ghostlan_capture`, `ghostlan_capture_inspect`
+- **GUI & Media:** `ghostlan_gui_windows`, `ghostlan_gui_wait_window`, `ghostlan_gui_screenshot` *(returns native PNG `ImageContent` + path, optional `out_path`)*, `ghostlan_gui_click`, `ghostlan_gui_type`, `ghostlan_gui_key`, `ghostlan_gui_record`, `ghostlan_gui_motion`, `ghostlan_audio_check`
 
 ---
 
 ## Limitations, Quirks & Workarounds (For Agents)
 
+**Always run `ghostlan_doctor` (or `ghostlan doctor`) first** on a new machine or whenever something fails—it immediately reports whether capabilities (`setcap`), `Xvfb`/`xauth`/`xdotool`/`import`, `openbox`, or `pipewire`/`pactl` are installed and ready.
+
 - **No virtual webcam (`/dev/video*`):** `--gui` provides an isolated X11 display (`Xvfb`) and `--audio-null` provides isolated PipeWire virtual audio sinks (`ghostlan_sink`, `ghostlan_mic`), **not** a V4L2 camera device. For synthetic video, use OBS `color_source`/`xshm_input` or `ffmpeg -f lavfi -i testsrc`.
 - **Window Manager in `--gui`:** If `openbox` or `fluxbox` is installed, `ghostlan` auto-starts it inside each ghost's `Xvfb`. If neither is installed, `_NET_ACTIVE_WINDOW` is unavailable and `ghostlan` falls back to `xdotool windowfocus`; if `Escape`/dialog shortcuts don't work on a popup, take a screenshot and click the dialog button directly.
 - **No `wait_ms` on `start`/`exec`:** Use `ghostlan_wait_log` (or `ghostlan wait-log`) and `ghostlan_gui_wait_window` instead of fixed `sleep` calls.
-- **Raw socket tools (`tcpdump`, etc.):** Child processes run with `PR_SET_NO_NEW_PRIVS` as your unprivileged user, so `cap_net_raw` binaries like `tcpdump` won't capture inside a ghost. Unprivileged ICMP `ping` **does** work (via per-netns `ping_group_range`), and `ghostlan status` reports live interface `rx_bytes`/`tx_bytes`/`rx_dropped`.
+- **Raw socket tools (`tcpdump` inside ghost):** Child processes run with `PR_SET_NO_NEW_PRIVS` as your unprivileged user, so `tcpdump` won't capture *inside* a ghost. Use `ghostlan capture start` + `ghostlan capture inspect` (or `ghostlan_capture` / `ghostlan_capture_inspect` in MCP) to capture on the host-side `veth` and decode `.pcap` files instead. Unprivileged ICMP `ping` **does** work inside ghosts.
 - **`netem` units & direction:** `--delay` and `--jitter` take integer milliseconds (e.g. `--delay 50`, not `50ms`), and `netem` applies to **egress** on that ghost's `eth0`.
+
+### If Something Fails — What to Check First
+| Symptom / Error | What to Check First |
+|---|---|
+| `insufficient privileges` / `Operation not permitted` | Run `ghostlan_doctor`; if `capabilities` is missing, user must run `ghostlan setup` once. |
+| `Xvfb` / `xauth` / `xdotool` / `import` not found | Run `ghostlan_doctor` (`gui_ready`) and ask user to install the missing base X11 packages. |
+| Popup/dialog ignores `key` or `_NET_ACTIVE_WINDOW` | Check `wm_ready` in `ghostlan_doctor`; take a screenshot (`ghostlan_gui_screenshot`) and click the button directly. |
+| App ignores config written to `<home_dir>/.config/...` | `ghostlan` sets `XDG_CONFIG_HOME=<home_dir>/config` (`xdg_config_home` in `up`/`status`); write there instead of `.config`. |
+| `could not determine default IPv4 uplink interface` (`--nat`) | Pass explicit `--uplink <iface>` or check host default IPv4 route. |
+| `already exists` / leftover bridge or netns after a crash | Run `ghostlan clean` (CLI) or `ghostlan_down`. |
 
 ---
 

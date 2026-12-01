@@ -16,7 +16,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/saifmukhtar/ghostlan"
+	"github.com/saifmukhtar/ghostlan/internal/doctor"
 	"github.com/saifmukhtar/ghostlan/internal/gui"
+	"github.com/saifmukhtar/ghostlan/internal/media"
 	glnet "github.com/saifmukhtar/ghostlan/internal/net"
 	"github.com/saifmukhtar/ghostlan/internal/proc"
 	"github.com/saifmukhtar/ghostlan/internal/state"
@@ -26,9 +28,20 @@ import (
 func NewServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{
 		Name:    "ghostlan",
-		Version: "0.1.0",
+		Version: "0.2.0",
 	}, &mcp.ServerOptions{
-		Instructions: "ghostlan creates 1..N isolated virtual PCs ('ghosts') on a named Linux virtual LAN with tc netem fault injection, optional --nat internet access, and per-ghost headless Xvfb GUI control. Read resource ghostlan://readme for full CLI/MCP docs and FAQs.",
+		Instructions: `ghostlan spins up 1..N isolated Linux virtual PCs ("ghosts") on a named virtual LAN (netns + bridge + tc netem + headless Xvfb + isolated PipeWire).
+
+Quick Guide (no tool call needed):
+1. Always run ghostlan_doctor first on a new host or when any tool fails—it checks capabilities (setcap), ip_forward, Xvfb/xauth/xdotool/import, openbox, and pipewire/pactl. If base tools are missing, tell the user which packages/setup step to run instead of retrying blindly.
+2. Storage mode: Before calling ghostlan_up on a new LAN when unspecified, ask the user if they want default (/tmp/ghostlan, fast tmpfs), private=true ($XDG_RUNTIME_DIR/ghostlan, 0700 per-user), or dir="<path>" (disk-backed for multi-GB files).
+3. Paths & Env: Each ghost isolates HOME, TMPDIR, XDG_CONFIG_HOME (<home_dir>/config), and XDG_DATA_HOME (<home_dir>/data). Write app configs to xdg_config_home (from ghostlan_up/status), NOT <home_dir>/.config.
+4. GUI (--gui): Each ghost gets its own headless Xvfb (:99+) with xauth + auto-started openbox/fluxbox if installed. If wm_ready=false or a popup ignores keys, take ghostlan_gui_screenshot and click coordinates directly.
+5. Audio (audio_null=true): Isolated per-ghost PipeWire + null sinks (ghostlan_sink, ghostlan_mic), zero host mic/speaker bleed. No virtual /dev/video* webcam exists; use OBS color_source/xshm_input or ffmpeg testsrc.
+6. Logs & Waiting: Prefer ghostlan_wait_log and ghostlan_logs (supports filter + since_line) over exec sleep/grep.
+7. Quirks & Cleanup: Child processes run as $USER with PR_SET_NO_NEW_PRIVS (unprivileged ping works; tcpdump inside a ghost does not—use ghostlan_capture + ghostlan_capture_inspect on the host veth, or ghostlan_status counters). Always call ghostlan_down when finished (or ghostlan clean on CLI if a previous run crashed).
+
+Full docs are also in MCP resource ghostlan://readme.`,
 	})
 
 	s.AddResource(&mcp.Resource{
@@ -207,6 +220,13 @@ type msgOut struct {
 }
 
 func registerLanTools(s *mcp.Server) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_doctor",
+		Description: "Check host capabilities, kernel forwarding, and optional GUI/audio tools readiness",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ lsIn) (*mcp.CallToolResult, doctor.Report, error) {
+		return nil, doctor.Run(), nil
+	})
+
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "ghostlan_ls",
 		Description: "List all active virtual LANs and their ghosts",
@@ -535,6 +555,38 @@ func registerNetTools(s *mcp.Server) {
 		}
 		return nil, msgOut{Message: fmt.Sprintf("link %s on %s/%s", stateStr, in.LAN, in.Ghost)}, nil
 	})
+
+	type captureIn struct {
+		LAN         string `json:"lan" jsonschema:"Name of the virtual LAN"`
+		Ghost       string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+		DurationSec int    `json:"duration_sec,omitempty" jsonschema:"Capture duration in seconds (default 5)"`
+		MaxPackets  int    `json:"max_packets,omitempty" jsonschema:"Max packets to capture (default 2000)"`
+		OutPath     string `json:"out_path,omitempty" jsonschema:"Optional output .pcap file path"`
+	}
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_capture",
+		Description: "Capture live packets on a ghost's host-side veth into a .pcap file (requires CAP_NET_RAW)",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in captureIn) (*mcp.CallToolResult, glnet.CaptureResult, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, glnet.CaptureResult{}, err
+		}
+		res, err := glnet.CaptureGhost(st, in.Ghost, in.OutPath, in.DurationSec, in.MaxPackets)
+		return nil, res, err
+	})
+
+	type inspectIn struct {
+		PcapPath string `json:"pcap_path" jsonschema:"Path to saved .pcap file"`
+		Filter   string `json:"filter,omitempty" jsonschema:"Optional tcpdump BPF filter (e.g. 'udp port 7960')"`
+		Limit    int    `json:"limit,omitempty" jsonschema:"Max decoded packet lines to return (default 50)"`
+	}
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_capture_inspect",
+		Description: "Summarize a saved .pcap file (packet/byte/TCP/UDP/ICMP counts + decoded lines via tcpdump -r)",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in inspectIn) (*mcp.CallToolResult, glnet.InspectResult, error) {
+		res, err := glnet.InspectPcap(in.PcapPath, in.Filter, in.Limit)
+		return nil, res, err
+	})
 }
 
 // --- GUI Tools ---
@@ -682,5 +734,57 @@ func registerGUITools(s *mcp.Server) {
 			return nil, msgOut{}, err
 		}
 		return nil, msgOut{Message: fmt.Sprintf("sent key %q in %s/%s", in.Key, in.LAN, in.Ghost)}, nil
+	})
+
+	type recordIn struct {
+		LAN         string `json:"lan" jsonschema:"Name of the virtual LAN"`
+		Ghost       string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+		DurationSec int    `json:"duration_sec,omitempty" jsonschema:"Recording duration in seconds (default 3)"`
+		OutPath     string `json:"out_path,omitempty" jsonschema:"Optional output MP4 path"`
+	}
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_gui_record",
+		Description: "Record a short MP4 video clip (and audio if audio_null=true) of a ghost's virtual display",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in recordIn) (*mcp.CallToolResult, gui.RecordResult, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, gui.RecordResult{}, err
+		}
+		res, err := gui.RecordScreen(st, in.Ghost, in.OutPath, in.DurationSec)
+		return nil, res, err
+	})
+
+	type motionIn struct {
+		LAN        string `json:"lan" jsonschema:"Name of the virtual LAN"`
+		Ghost      string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+		IntervalMs int    `json:"interval_ms,omitempty" jsonschema:"Interval between compared frames in ms (default 500)"`
+	}
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_gui_motion",
+		Description: "Compare two spaced frames on a ghost's virtual display to verify video motion vs frozen screen",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in motionIn) (*mcp.CallToolResult, gui.MotionResult, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, gui.MotionResult{}, err
+		}
+		res, err := gui.CheckMotion(st, in.Ghost, in.IntervalMs)
+		return nil, res, err
+	})
+
+	type audioCheckIn struct {
+		LAN         string `json:"lan" jsonschema:"Name of the virtual LAN"`
+		Ghost       string `json:"ghost" jsonschema:"Ghost name inside the LAN"`
+		DurationSec int    `json:"duration_sec,omitempty" jsonschema:"Sample duration in seconds (default 2)"`
+	}
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_audio_check",
+		Description: "Sample ghostlan_sink.monitor via ffmpeg volumedetect to measure dB levels and detect silence",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in audioCheckIn) (*mcp.CallToolResult, media.AudioCheckResult, error) {
+		st, err := state.Load(in.LAN)
+		if err != nil {
+			return nil, media.AudioCheckResult{}, err
+		}
+		res, err := media.CheckAudio(st, in.Ghost, in.DurationSec)
+		return nil, res, err
 	})
 }

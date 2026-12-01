@@ -378,34 +378,35 @@ func createGhost(s *state.LanState, br *netlink.Bridge, idx, thirdOctet int, nam
 	}
 
 	var xdgRuntimeDir string
-	var pwPID, pulsePID int
+	var pwPID, wpPID, pulsePID int
 	if s.AudioNull {
 		var err error
-		xdgRuntimeDir, pwPID, pulsePID, err = media.StartAudio(homeDir)
+		xdgRuntimeDir, pwPID, wpPID, pulsePID, err = media.StartAudio(homeDir)
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	return &state.Ghost{
-		Name:          name,
-		NetNS:         nsName,
-		HostVeth:      hostVeth,
-		PeerVeth:      "eth0",
-		IP:            ipCIDR,
-		LinkUp:        true,
-		HomeDir:       homeDir,
-		XDGConfigHome: filepath.Join(homeDir, "config"),
-		XDGDataHome:   filepath.Join(homeDir, "data"),
-		XDGRuntimeDir: xdgRuntimeDir,
-		TmpDir:        filepath.Join(homeDir, "tmp"),
-		Display:       display,
-		XAuthority:    authPath,
-		XvfbPID:       xvfbPID,
-		WMPID:         wmPID,
-		PipeWirePID:   pwPID,
-		PulsePID:      pulsePID,
-		Procs:         make(map[string]*state.Proc),
+		Name:           name,
+		NetNS:          nsName,
+		HostVeth:       hostVeth,
+		PeerVeth:       "eth0",
+		IP:             ipCIDR,
+		LinkUp:         true,
+		HomeDir:        homeDir,
+		XDGConfigHome:  filepath.Join(homeDir, "config"),
+		XDGDataHome:    filepath.Join(homeDir, "data"),
+		XDGRuntimeDir:  xdgRuntimeDir,
+		TmpDir:         filepath.Join(homeDir, "tmp"),
+		Display:        display,
+		XAuthority:     authPath,
+		XvfbPID:        xvfbPID,
+		WMPID:          wmPID,
+		PipeWirePID:    pwPID,
+		WirePlumberPID: wpPID,
+		PulsePID:       pulsePID,
+		Procs:          make(map[string]*state.Proc),
 	}, nil
 }
 

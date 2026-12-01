@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/saifmukhtar/ghostlan"
+	"github.com/saifmukhtar/ghostlan/internal/doctor"
 	"github.com/saifmukhtar/ghostlan/internal/gui"
 	mcpserver "github.com/saifmukhtar/ghostlan/internal/mcp"
+	"github.com/saifmukhtar/ghostlan/internal/media"
 	glnet "github.com/saifmukhtar/ghostlan/internal/net"
 	"github.com/saifmukhtar/ghostlan/internal/proc"
 	"github.com/saifmukhtar/ghostlan/internal/state"
@@ -46,8 +48,11 @@ func main() {
 		waitLogCmd(),
 		netemCmd(),
 		linkCmd(),
+		captureCmd(),
 		guiCmd(),
+		audioCmd(),
 		mcpCmd(),
+		doctorCmd(),
 		docsCmd(),
 		setupCmd(),
 		enterCmd(),
@@ -937,7 +942,118 @@ func guiCmd() *cobra.Command {
 	waitWindowCmd.Flags().DurationVar(&waitTimeout, "timeout", 10*time.Second, "max time to wait")
 	waitWindowCmd.Flags().BoolVar(&waitJSON, "json", false, "output machine-readable JSON")
 
-	cmd.AddCommand(windowsCmd, screenshotCmd, clickCmd, typeCmd, keyCmd, waitWindowCmd)
+	var recDuration int
+	recordCmd := &cobra.Command{
+		Use:   "record <lan> <ghost> [out.mp4]",
+		Short: "Record a short MP4 video (and audio if --audio-null) of a ghost's virtual screen",
+		Args:  cobra.RangeArgs(1, 3),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			targetLan, ghost, rest, err := resolveTarget(cmd, args)
+			if err != nil {
+				return err
+			}
+			if len(rest) > 1 {
+				return fmt.Errorf("expected at most one output path, got %v", rest)
+			}
+			outPath := ""
+			if len(rest) == 1 {
+				outPath = rest[0]
+			}
+			s, err := state.Load(targetLan)
+			if err != nil {
+				return err
+			}
+			res, err := gui.RecordScreen(s, ghost, outPath, recDuration)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("%s (duration=%ds, audio=%v)\n", res.VideoPath, res.DurationSec, res.AudioIncluded)
+			return nil
+		},
+	}
+	recordCmd.Flags().IntVar(&recDuration, "duration", 3, "recording duration in seconds")
+
+	var motionInterval int
+	var motionJSON bool
+	motionCmd := &cobra.Command{
+		Use:   "motion <lan> <ghost>",
+		Short: "Check whether pixels on a ghost's virtual display are changing (video playback check)",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			targetLan, ghost, rest, err := resolveTarget(cmd, args)
+			if err != nil {
+				return err
+			}
+			if len(rest) > 0 {
+				return fmt.Errorf("unexpected extra arguments: %v", rest)
+			}
+			s, err := state.Load(targetLan)
+			if err != nil {
+				return err
+			}
+			res, err := gui.CheckMotion(s, ghost, motionInterval)
+			if err != nil {
+				return err
+			}
+			if motionJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(res)
+			}
+			fmt.Printf("%s/%s moving=%v changed=%.2f%% (interval=%dms)\n",
+				targetLan, ghost, res.Moving, res.ChangedPct, res.IntervalMs)
+			return nil
+		},
+	}
+	motionCmd.Flags().IntVar(&motionInterval, "interval", 500, "interval between frames in ms")
+	motionCmd.Flags().BoolVar(&motionJSON, "json", false, "output machine-readable JSON")
+
+	cmd.AddCommand(windowsCmd, screenshotCmd, clickCmd, typeCmd, keyCmd, waitWindowCmd, recordCmd, motionCmd)
+	return cmd
+}
+
+func audioCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "audio",
+		Short: "Inspect isolated PipeWire virtual audio inside ghosts (--audio-null)",
+	}
+
+	var durSec int
+	var asJSON bool
+	checkCmd := &cobra.Command{
+		Use:   "check <lan> <ghost>",
+		Short: "Sample ghostlan_sink.monitor via ffmpeg volumedetect to check audio levels/silence",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			targetLan, ghost, rest, err := resolveTarget(cmd, args)
+			if err != nil {
+				return err
+			}
+			if len(rest) > 0 {
+				return fmt.Errorf("unexpected extra arguments: %v", rest)
+			}
+			s, err := state.Load(targetLan)
+			if err != nil {
+				return err
+			}
+			res, err := media.CheckAudio(s, ghost, durSec)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(res)
+			}
+			fmt.Printf("%s/%s silent=%v mean=%.1fdB max=%.1fdB (%ds)\n",
+				targetLan, ghost, res.Silent, res.MeanDB, res.MaxDB, res.DurationSec)
+			return nil
+		},
+	}
+	checkCmd.Flags().IntVar(&durSec, "duration", 2, "sample duration in seconds")
+	checkCmd.Flags().BoolVar(&asJSON, "json", false, "output machine-readable JSON")
+
+	cmd.AddCommand(checkCmd)
 	return cmd
 }
 
@@ -1012,6 +1128,36 @@ func docsCmd() *cobra.Command {
 	}
 }
 
+func doctorCmd() *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "doctor",
+		Short: "Check capabilities, kernel settings, and optional GUI/audio tools",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			rep := doctor.Run()
+			if asJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(rep)
+			}
+			fmt.Printf("core_ready=%v  gui_ready=%v  wm_ready=%v  audio_ready=%v\n\n",
+				rep.CoreReady, rep.GUIReady, rep.WMReady, rep.AudioReady)
+			w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+			fmt.Fprintln(w, "CHECK\tCATEGORY\tSTATUS\tDETAIL")
+			for _, c := range rep.Checks {
+				detail := c.Detail
+				if detail == "" {
+					detail = c.Path
+				}
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", c.Name, c.Category, c.Status, detail)
+			}
+			return w.Flush()
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "output machine-readable JSON")
+	return cmd
+}
+
 func cleanCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "clean",
@@ -1037,6 +1183,89 @@ func cleanCmd() *cobra.Command {
 	}
 }
 
+func captureCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "capture",
+		Short: "Capture live ghost traffic to .pcap and inspect saved .pcap files",
+	}
+
+	var durSec int
+	var maxPkts int
+	var startJSON bool
+	startCap := &cobra.Command{
+		Use:   "start <lan> <ghost> [out.pcap]",
+		Short: "Capture packets on a ghost's host veth into a .pcap file",
+		Args:  cobra.RangeArgs(1, 3),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !hasEffectiveCaps(13) {
+				return fmt.Errorf("packet capture requires CAP_NET_RAW: run `ghostlan setup` once (or use sudo)")
+			}
+			targetLan, ghost, rest, err := resolveTarget(cmd, args)
+			if err != nil {
+				return err
+			}
+			if len(rest) > 1 {
+				return fmt.Errorf("expected at most one output path, got %v", rest)
+			}
+			outPath := ""
+			if len(rest) == 1 {
+				outPath = rest[0]
+			}
+			s, err := state.Load(targetLan)
+			if err != nil {
+				return err
+			}
+			res, err := glnet.CaptureGhost(s, ghost, outPath, durSec, maxPkts)
+			if err != nil {
+				return err
+			}
+			if startJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(res)
+			}
+			fmt.Printf("%s (packets=%d, bytes=%d, tcp=%d, udp=%d, icmp=%d, duration=%ds)\n",
+				res.PcapPath, res.Packets, res.Bytes, res.TCP, res.UDP, res.ICMP, res.DurationSec)
+			return nil
+		},
+	}
+	startCap.Flags().IntVar(&durSec, "duration", 5, "capture duration in seconds")
+	startCap.Flags().IntVar(&maxPkts, "max-packets", 2000, "maximum packets to capture")
+	startCap.Flags().BoolVar(&startJSON, "json", false, "output machine-readable JSON")
+
+	var filter string
+	var limit int
+	var inspectJSON bool
+	inspectCap := &cobra.Command{
+		Use:   "inspect <pcap-file>",
+		Short: "Summarize and decode a saved .pcap file (uses tcpdump -r if installed)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			res, err := glnet.InspectPcap(args[0], filter, limit)
+			if err != nil {
+				return err
+			}
+			if inspectJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(res)
+			}
+			fmt.Printf("%s: packets=%d bytes=%d tcp=%d udp=%d icmp=%d\n",
+				res.PcapPath, res.Packets, res.Bytes, res.TCP, res.UDP, res.ICMP)
+			for _, line := range res.Lines {
+				fmt.Println(line)
+			}
+			return nil
+		},
+	}
+	inspectCap.Flags().StringVar(&filter, "filter", "", "optional tcpdump BPF filter (e.g. 'udp port 7960')")
+	inspectCap.Flags().IntVar(&limit, "limit", 50, "max decoded lines to show")
+	inspectCap.Flags().BoolVar(&inspectJSON, "json", false, "output machine-readable JSON")
+
+	cmd.AddCommand(startCap, inspectCap)
+	return cmd
+}
+
 func setupCmd() *cobra.Command {
 	var targetPath string
 	var withMCP bool
@@ -1052,7 +1281,7 @@ func setupCmd() *cobra.Command {
 				exe = resolved
 			}
 
-			const caps = "cap_net_admin,cap_sys_admin,cap_dac_override+ep"
+			const caps = "cap_net_admin,cap_sys_admin,cap_dac_override,cap_net_raw+ep"
 			_, gid := detectOwner()
 			gidStr := strconv.Itoa(gid)
 

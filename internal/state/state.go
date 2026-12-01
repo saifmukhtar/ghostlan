@@ -58,8 +58,9 @@ type Ghost struct {
 	XAuthority    string           `json:"xauthority,omitempty"`
 	XvfbPID       int              `json:"xvfb_pid,omitempty"`
 	WMPID         int              `json:"wm_pid,omitempty"`
-	PipeWirePID   int              `json:"pipewire_pid,omitempty"`
-	PulsePID      int              `json:"pulse_pid,omitempty"`
+	PipeWirePID    int              `json:"pipewire_pid,omitempty"`
+	WirePlumberPID int              `json:"wireplumber_pid,omitempty"`
+	PulsePID       int              `json:"pulse_pid,omitempty"`
 	Netem    *NetemConfig     `json:"netem,omitempty"`
 	Procs    map[string]*Proc `json:"procs,omitempty"`
 }

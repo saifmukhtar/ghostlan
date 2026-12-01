@@ -70,37 +70,63 @@ func waitSocket(sockPath string, pid int, timeout time.Duration) error {
 	return fmt.Errorf("timed out waiting for socket %s", sockPath)
 }
 
-// StartAudio launches an isolated PipeWire + pipewire-pulse instance in homeDir/run
-// with virtual null sinks (no host hardware/mic/speaker bleed).
-func StartAudio(homeDir string) (runtimeDir string, pwPID int, pulsePID int, err error) {
+const wireplumberDisableHWConf = `wireplumber.profiles = {
+  main = {
+    monitor.alsa = disabled
+    monitor.alsa-midi = disabled
+    monitor.bluez = disabled
+    monitor.v4l2 = disabled
+    monitor.libcamera = disabled
+  }
+}
+`
+
+// StartAudio launches an isolated PipeWire + WirePlumber (hardware monitors disabled) + pipewire-pulse
+// instance in homeDir/run with virtual null sinks (no host hardware/mic/speaker bleed).
+func StartAudio(homeDir string) (runtimeDir string, pwPID, wpPID, pulsePID int, err error) {
 	runtimeDir = filepath.Join(homeDir, "run")
 	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
-		return "", 0, 0, fmt.Errorf("create runtime dir %s: %w", runtimeDir, err)
+		return "", 0, 0, 0, fmt.Errorf("create runtime dir %s: %w", runtimeDir, err)
 	}
 	_ = os.Chmod(runtimeDir, 0o700)
+
+	wpConfDir := filepath.Join(homeDir, "config", "wireplumber", "wireplumber.conf.d")
+	if err := os.MkdirAll(wpConfDir, 0o755); err != nil {
+		return "", 0, 0, 0, fmt.Errorf("create wireplumber config dir: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(wpConfDir, "90-disable-hw.conf"), []byte(wireplumberDisableHWConf), 0o644); err != nil {
+		return "", 0, 0, 0, fmt.Errorf("write wireplumber config: %w", err)
+	}
 
 	env := isolatedMediaEnv(homeDir, runtimeDir)
 
 	defer func() {
 		if err != nil {
-			StopAudio(pwPID, pulsePID)
+			StopAudio(pwPID, wpPID, pulsePID)
 		}
 	}()
 
 	pwPID, err = startDaemon("pipewire", env, filepath.Join(homeDir, "logs", "pipewire.log"))
 	if err != nil {
-		return "", 0, 0, fmt.Errorf("start pipewire: %w", err)
+		return "", 0, 0, 0, fmt.Errorf("start pipewire: %w", err)
 	}
 	if err = waitSocket(filepath.Join(runtimeDir, "pipewire-0"), pwPID, 3*time.Second); err != nil {
-		return "", 0, 0, fmt.Errorf("pipewire socket: %w", err)
+		return "", 0, 0, 0, fmt.Errorf("pipewire socket: %w", err)
+	}
+
+	if _, wpErr := exec.LookPath("wireplumber"); wpErr == nil {
+		wpPID, err = startDaemon("wireplumber", env, filepath.Join(homeDir, "logs", "wireplumber.log"))
+		if err != nil {
+			return "", 0, 0, 0, fmt.Errorf("start wireplumber: %w", err)
+		}
 	}
 
 	pulsePID, err = startDaemon("pipewire-pulse", env, filepath.Join(homeDir, "logs", "pipewire-pulse.log"))
 	if err != nil {
-		return "", 0, 0, fmt.Errorf("start pipewire-pulse: %w", err)
+		return "", 0, 0, 0, fmt.Errorf("start pipewire-pulse: %w", err)
 	}
 	if err = waitSocket(filepath.Join(runtimeDir, "pulse", "native"), pulsePID, 3*time.Second); err != nil {
-		return "", 0, 0, fmt.Errorf("pipewire-pulse socket: %w", err)
+		return "", 0, 0, 0, fmt.Errorf("pipewire-pulse socket: %w", err)
 	}
 
 	// Create virtual null output sink (+ monitor) and virtual null mic sink.
@@ -112,10 +138,10 @@ func StartAudio(homeDir string) (runtimeDir string, pwPID int, pulsePID int, err
 		c := exec.Command(args[0], args[1:]...)
 		c.Env = env
 		if out, cErr := c.CombinedOutput(); cErr != nil {
-			return "", 0, 0, fmt.Errorf("%s: %w (%s)", strings.Join(args, " "), cErr, strings.TrimSpace(string(out)))
+			return "", 0, 0, 0, fmt.Errorf("%s: %w (%s)", strings.Join(args, " "), cErr, strings.TrimSpace(string(out)))
 		}
 	}
-	// Best-effort defaults (may return Not supported when running without a session manager).
+	// Best-effort defaults
 	for _, args := range [][]string{
 		{"pactl", "set-default-sink", "ghostlan_sink"},
 		{"pactl", "set-default-source", "ghostlan_sink.monitor"},
@@ -125,7 +151,7 @@ func StartAudio(homeDir string) (runtimeDir string, pwPID int, pulsePID int, err
 		_ = c.Run()
 	}
 
-	return runtimeDir, pwPID, pulsePID, nil
+	return runtimeDir, pwPID, wpPID, pulsePID, nil
 }
 
 func killProc(pid int) {
@@ -144,18 +170,20 @@ func killProc(pid int) {
 	}
 }
 
-// StopAudio terminates per-ghost pipewire-pulse and pipewire daemons.
-func StopAudio(pwPID, pulsePID int) {
+// StopAudio terminates per-ghost pipewire-pulse, wireplumber, and pipewire daemons.
+func StopAudio(pwPID, wpPID, pulsePID int) {
 	killProc(pulsePID)
+	killProc(wpPID)
 	killProc(pwPID)
 }
 
 // StopAllAudio stops isolated audio daemons for every ghost in the LAN.
 func StopAllAudio(s *state.LanState) {
 	for _, g := range s.Ghosts {
-		if g.PipeWirePID > 0 || g.PulsePID > 0 {
-			StopAudio(g.PipeWirePID, g.PulsePID)
+		if g.PipeWirePID > 0 || g.WirePlumberPID > 0 || g.PulsePID > 0 {
+			StopAudio(g.PipeWirePID, g.WirePlumberPID, g.PulsePID)
 			g.PipeWirePID = 0
+			g.WirePlumberPID = 0
 			g.PulsePID = 0
 		}
 	}

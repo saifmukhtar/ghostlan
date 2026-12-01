@@ -18,11 +18,11 @@ func TestStartAndStopAudio(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	runtimeDir, pwPID, pulsePID, err := StartAudio(dir)
+	runtimeDir, pwPID, wpPID, pulsePID, err := StartAudio(dir)
 	if err != nil {
 		t.Fatalf("StartAudio failed: %v", err)
 	}
-	defer StopAudio(pwPID, pulsePID)
+	defer StopAudio(pwPID, wpPID, pulsePID)
 
 	cmd := exec.Command("pactl", "list", "short", "sinks")
 	cmd.Env = isolatedMediaEnv(dir, runtimeDir)
