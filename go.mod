@@ -1,6 +1,6 @@
 module github.com/saifmukhtar/ghostlan
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/google/nftables v0.3.0
@@ -8,7 +8,7 @@ require (
 	github.com/spf13/cobra v1.10.2
 	github.com/vishvananda/netlink v1.3.1
 	github.com/vishvananda/netns v0.0.5
-	golang.org/x/sys v0.41.0
+	golang.org/x/sys v0.50.0
 )
 
 require (

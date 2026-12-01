@@ -10,13 +10,13 @@ permissions:
 
 jobs:
   build-and-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
-          go-version: "1.25"
+          go-version: "1.26"
 
       - name: Test
         run: go test ./...
@@ -29,7 +29,7 @@ jobs:
           (cd dist && sha256sum ghostlan-linux-amd64 ghostlan-linux-arm64 > checksums.txt)
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/ghostlan-linux-amd64
