@@ -17,6 +17,20 @@ Testing distributed, P2P, media-transport, or desktop apps normally forces you i
 
 ---
 
+## Use Cases
+
+- **2-PC / P2P & Media Streaming Tests on One Machine:** Test sender/receiver apps (OBS-to-OBS, VoIP, QUIC/UDP, LAN/mDNS discovery) under real packet loss, jitter, bandwidth caps, and cable unplug/replug (`link down`/`up`).
+- **Autonomous LLM E2E Testing (No Babysitting):** Designed from the ground up as an **MCP server** so any AI coding agent (Claude Code, Antigravity, Cursor, Claude Desktop, Windsurf) can run full multi-machine tests end-to-end without `sudo` prompts or hijacking your real desktop.
+- **Multi-Instance Isolation Without Docker/VMs:** Run multiple copies of desktop apps that normally collide on `/tmp` lockfiles, `$HOME`/XDG configs, ports, or PipeWire audio—at native speed.
+
+### How Autonomous LLM Testing Works (MCP-First)
+1. **Zero `sudo` prompts:** One-time `ghostlan setup --mcp` grants `setcap` and registers `ghostlan mcp` across your installed AI clients.
+2. **Visual feedback loop:** With `--gui`, each ghost gets its own headless `Xvfb -auth` display. The agent calls `ghostlan_gui_screenshot` and receives a native PNG directly in MCP, then drives dialogs with `ghostlan_gui_click` / `type` / `key`.
+3. **Deterministic waiting & filtering:** Instead of brittle `sleep` + `grep`, the agent uses `ghostlan_gui_wait_window`, `ghostlan_wait_log`, and `ghostlan_logs` (`filter` + `since_line`).
+4. **Live fault injection:** The agent calls `ghostlan_netem_set` (loss/delay/jitter/rate), `ghostlan_link` (up/down), and `ghostlan_status` (rx/tx/drop counters) mid-test, then cleans up with `ghostlan_down`.
+
+---
+
 ## Requirements & One-Time Setup
 
 ### Runtime Dependencies
