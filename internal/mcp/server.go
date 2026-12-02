@@ -30,7 +30,7 @@ import (
 func NewServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{
 		Name:    "ghostlan",
-		Version: "0.2.1",
+		Version: "0.3.0",
 	}, &mcp.ServerOptions{
 		Instructions: `ghostlan spins up 1..N isolated Linux virtual PCs ("ghosts") on a named virtual LAN (netns + bridge + tc netem + headless Xvfb + isolated PipeWire).
 
