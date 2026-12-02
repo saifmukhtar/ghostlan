@@ -95,7 +95,7 @@ sudo ghostlan setup</code></pre>
     <section id="mcp" aria-labelledby="mcp-heading">
       <h2 id="mcp-heading">MCP Server for AI Agents</h2>
       <p>
-        Run <code>ghostlan mcp</code> (stdio) or <code>ghostlan mcp --http 127.0.0.1:7331</code> to expose 24 tools—including lifecycle, process execution, log waiting, network shaping, packet capture, GUI screenshots/input, and audio checks—plus embedded documentation at <code>ghostlan://readme</code>.
+        Run <code>ghostlan mcp</code> (stdio) or <code>ghostlan mcp --http 127.0.0.1:7331</code> to expose 25 tools—including lifecycle, process execution, log waiting, network shaping, packet capture, GUI screenshots/input, audio checks, and the live <code>ghostlan serve</code> web viewer—plus embedded documentation at <code>ghostlan://readme</code>.
       </p>
       <pre role="region" aria-labelledby="mcp-heading" tabindex="0"><code>ghostlan up demo --ghosts alice,bob --gui --audio-null
 ghostlan capture start demo alice /tmp/demo.pcap --duration 5

@@ -12,6 +12,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -21,6 +22,7 @@ import (
 	"github.com/saifmukhtar/ghostlan/internal/media"
 	glnet "github.com/saifmukhtar/ghostlan/internal/net"
 	"github.com/saifmukhtar/ghostlan/internal/proc"
+	"github.com/saifmukhtar/ghostlan/internal/serve"
 	"github.com/saifmukhtar/ghostlan/internal/state"
 )
 
@@ -61,10 +63,11 @@ Full docs are also in MCP resource ghostlan://readme.`,
 		}, nil
 	})
 
-	registerLanTools(s)
+	mgr := &serveManager{}
+	registerLanTools(s, mgr)
 	registerProcTools(s)
 	registerNetTools(s)
-	registerGUITools(s)
+	registerGUITools(s, mgr)
 	return s
 }
 
@@ -219,7 +222,7 @@ type msgOut struct {
 	Message string `json:"message"`
 }
 
-func registerLanTools(s *mcp.Server) {
+func registerLanTools(s *mcp.Server, mgr *serveManager) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "ghostlan_doctor",
 		Description: "Check host capabilities, kernel forwarding, and optional GUI/audio tools readiness",
@@ -338,6 +341,7 @@ func registerLanTools(s *mcp.Server) {
 		if err != nil {
 			return nil, msgOut{}, err
 		}
+		mgr.stopIfLan(lanNameOut)
 		return nil, msgOut{Message: fmt.Sprintf("ghostlan %q torn down", lanNameOut)}, nil
 	})
 }
@@ -633,7 +637,7 @@ type keyIn struct {
 	Window string `json:"window,omitempty" jsonschema:"Optional window ID or title to focus first"`
 }
 
-func registerGUITools(s *mcp.Server) {
+func registerGUITools(s *mcp.Server, mgr *serveManager) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "ghostlan_gui_windows",
 		Description: "List visible X11 windows inside a ghost's virtual display",
@@ -787,4 +791,152 @@ func registerGUITools(s *mcp.Server) {
 		res, err := media.CheckAudio(st, in.Ghost, in.DurationSec)
 		return nil, res, err
 	})
+
+	type serveIn struct {
+		Action string `json:"action" jsonschema:"Action to perform: start, stop, or status"`
+		LAN    string `json:"lan,omitempty" jsonschema:"Name of the virtual LAN (required for start)"`
+		Ghost  string `json:"ghost,omitempty" jsonschema:"Optional ghost name (omit to serve all GUI ghosts)"`
+		Port   int    `json:"port,omitempty" jsonschema:"Localhost TCP port to bind (default 7332)"`
+		FPS    int    `json:"fps,omitempty" jsonschema:"Target capture framerate 1..60 (default 30)"`
+	}
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "ghostlan_serve",
+		Description: "Start, stop, or inspect the localhost web viewer (video, audio, mouse/keyboard) for one or all GUI ghosts",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in serveIn) (*mcp.CallToolResult, serveOut, error) {
+		switch strings.ToLower(strings.TrimSpace(in.Action)) {
+		case "status":
+			return nil, mgr.status(), nil
+		case "stop":
+			return nil, mgr.stop(), nil
+		case "start":
+			if strings.TrimSpace(in.LAN) == "" {
+				return nil, serveOut{}, fmt.Errorf("lan is required for action=start")
+			}
+			out, err := mgr.start(in.LAN, in.Ghost, in.Port, in.FPS)
+			return nil, out, err
+		default:
+			return nil, serveOut{}, fmt.Errorf("invalid action %q (expected start, stop, or status)", in.Action)
+		}
+	})
+}
+
+type serveOut struct {
+	Running bool   `json:"running"`
+	LAN     string `json:"lan,omitempty"`
+	Ghost   string `json:"ghost,omitempty"`
+	URL     string `json:"url,omitempty"`
+	FPS     int    `json:"fps,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+type serveManager struct {
+	mu     sync.Mutex
+	lan    string
+	ghost  string
+	url    string
+	fps    int
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (m *serveManager) status() serveOut {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cancel == nil {
+		return serveOut{Running: false, Message: "viewer is not running"}
+	}
+	return serveOut{
+		Running: true,
+		LAN:     m.lan,
+		Ghost:   m.ghost,
+		URL:     m.url,
+		FPS:     m.fps,
+	}
+}
+
+func (m *serveManager) stopLocked() {
+	if m.cancel != nil {
+		m.cancel()
+		done := m.done
+		m.cancel = nil
+		m.done = nil
+		m.lan = ""
+		m.ghost = ""
+		m.url = ""
+		m.fps = 0
+		if done != nil {
+			<-done
+		}
+	}
+}
+
+func (m *serveManager) stop() serveOut {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopLocked()
+	return serveOut{Running: false, Message: "viewer stopped"}
+}
+
+func (m *serveManager) stopIfLan(lan string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cancel != nil && m.lan == lan {
+		m.stopLocked()
+	}
+}
+
+func (m *serveManager) start(lan, ghost string, port, fps int) (serveOut, error) {
+	st, err := state.Load(lan)
+	if err != nil {
+		return serveOut{}, err
+	}
+	srv, err := serve.New(st, serve.Options{
+		LanName:   lan,
+		GhostName: ghost,
+		Port:      port,
+		FPS:       fps,
+	})
+	if err != nil {
+		return serveOut{}, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopLocked()
+
+	ln, err := net.Listen("tcp", srv.ListenAddr())
+	if err != nil {
+		return serveOut{}, fmt.Errorf("listen %s: %w", srv.ListenAddr(), err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ctx, ln)
+	}()
+
+	effectiveFPS := fps
+	if effectiveFPS <= 0 {
+		effectiveFPS = serve.DefaultFPS
+	}
+	if effectiveFPS > 60 {
+		effectiveFPS = 60
+	}
+
+	m.lan = lan
+	m.ghost = ghost
+	m.url = "http://" + srv.ListenAddr()
+	m.fps = effectiveFPS
+	m.cancel = cancel
+	m.done = done
+
+	return serveOut{
+		Running: true,
+		LAN:     m.lan,
+		Ghost:   m.ghost,
+		URL:     m.url,
+		FPS:     m.fps,
+		Message: "viewer started",
+	}, nil
 }

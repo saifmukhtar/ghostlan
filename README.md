@@ -129,7 +129,7 @@ go build -o ghostlan ./cmd/ghostlan
 | `ghostlan gui key <lan> <ghost> <key> [--window id\|title]` | Send a key or combo (e.g., `Return`, `ctrl+s`, `Escape`). |
 | `ghostlan gui record <lan> <ghost> [out.mp4] [--duration 3]` | Record a short MP4 video (and audio if `--audio-null`) of the ghost's virtual screen (`ffmpeg`). |
 | `ghostlan gui motion <lan> <ghost> [--interval 500] [--json]` | Compare two spaced frames to verify video motion vs frozen screen. |
-| `ghostlan serve <lan> [ghost] [--port 7332] [--fps 15]` | Serve a live `127.0.0.1` web viewer (video, audio, mouse/keyboard) for all GUI ghosts or a single ghost (use `ssh -L 7332:127.0.0.1:7332 <host>` remotely). |
+| `ghostlan serve <lan> [ghost] [--port 7332] [--fps 30]` | Serve a live `127.0.0.1` web viewer (video, audio, mouse/keyboard) for all GUI ghosts or a single ghost (use `ssh -L 7332:127.0.0.1:7332 <host>` remotely). |
 
 ### Isolated Audio (`--audio-null`)
 | Command | What it does |
@@ -161,11 +161,11 @@ Add to your MCP client config (Claude Desktop, Claude Code, Cursor, Antigravity,
 ```
 *(Always bind to `127.0.0.1`, never `0.0.0.0`, since `ghostlan` holds network capabilities.)*
 
-### Available MCP Tools (24)
+### Available MCP Tools (25)
 - **Diagnostics & LAN:** `ghostlan_doctor`, `ghostlan_ls`, `ghostlan_up`, `ghostlan_status`, `ghostlan_down`
 - **Processes:** `ghostlan_exec`, `ghostlan_start`, `ghostlan_stop`, `ghostlan_logs`, `ghostlan_wait_log`
 - **Network & Capture:** `ghostlan_netem_set`, `ghostlan_netem_clear`, `ghostlan_link`, `ghostlan_capture`, `ghostlan_capture_inspect`
-- **GUI & Media:** `ghostlan_gui_windows`, `ghostlan_gui_wait_window`, `ghostlan_gui_screenshot` *(returns native PNG `ImageContent` + path, optional `out_path`)*, `ghostlan_gui_click`, `ghostlan_gui_type`, `ghostlan_gui_key`, `ghostlan_gui_record`, `ghostlan_gui_motion`, `ghostlan_audio_check`
+- **GUI & Media:** `ghostlan_gui_windows`, `ghostlan_gui_wait_window`, `ghostlan_gui_screenshot` *(returns native PNG `ImageContent` + path, optional `out_path`)*, `ghostlan_gui_click`, `ghostlan_gui_type`, `ghostlan_gui_key`, `ghostlan_gui_record`, `ghostlan_gui_motion`, `ghostlan_audio_check`, `ghostlan_serve`
 
 ---
 
