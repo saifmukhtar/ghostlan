@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ghostlan — Isolated Linux Virtual LANs (netns, tc netem, Xvfb, PipeWire) &amp; MCP Server</title>
+  <meta name="description" content="Spin up 1..N isolated virtual PCs on a Linux virtual LAN with network namespaces, bridge, tc netem, headless Xvfb, isolated PipeWire audio, pcap capture, and an MCP server for AI agents.">
+  <link rel="canonical" href="https://saifmukhtar.github.io/ghostlan/">
+
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="ghostlan — Isolated Linux Virtual LANs &amp; MCP Server">
+  <meta property="og:description" content="Spin up 1..N isolated virtual PCs on a Linux virtual LAN with tc netem, headless Xvfb, PipeWire, pcap capture, and an MCP server.">
+  <meta property="og:url" content="https://saifmukhtar.github.io/ghostlan/">
+  <meta name="twitter:card" content="summary">
+
+  <link rel="stylesheet" href="styles.css">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "ghostlan",
+    "operatingSystem": "Linux",
+    "applicationCategory": "DeveloperApplication",
+    "description": "Spin up 1..N isolated virtual PCs on a Linux virtual LAN with network namespaces, bridge, tc netem, headless Xvfb, isolated PipeWire audio, pcap capture, and an MCP server.",
+    "url": "https://saifmukhtar.github.io/ghostlan/",
+    "codeRepository": "https://github.com/saifmukhtar/ghostlan",
+    "programmingLanguage": "Go",
+    "license": "https://opensource.org/licenses/MIT"
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="https://saifmukhtar.github.io/ghostlan/">ghostlan</a>
+      <nav aria-label="Primary navigation">
+        <ul class="nav-list">
+          <li><a href="#install">Install</a></li>
+          <li><a href="#features">Features</a></li>
+          <li><a href="#mcp">MCP Server</a></li>
+          <li><a href="https://github.com/saifmukhtar/ghostlan">GitHub</a></li>
+          <li><a href="https://pkg.go.dev/github.com/saifmukhtar/ghostlan">pkg.go.dev</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero" aria-labelledby="hero-title">
+      <h1 id="hero-title">Isolated Linux virtual LANs for CLI &amp; AI agent testing</h1>
+      <p class="lead">
+        <code>ghostlan</code> spins up 1..N isolated virtual PCs (&ldquo;ghosts&rdquo;) on a named Linux virtual LAN using network namespaces, a bridge, <code>tc netem</code>, headless Xvfb displays, isolated PipeWire audio, and host-side <code>pcap</code> capture&mdash;exposed over both a single static Go binary and an MCP server.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/saifmukhtar/ghostlan">View on GitHub</a>
+        <a class="btn" href="https://github.com/saifmukhtar/ghostlan/releases/latest">Latest Release</a>
+        <a class="btn" href="https://pkg.go.dev/github.com/saifmukhtar/ghostlan">Go Package Docs</a>
+      </div>
+    </section>
+
+    <section id="install" aria-labelledby="install-heading">
+      <h2 id="install-heading">Quick Install</h2>
+      <p>Install the static Linux binary (amd64 / arm64) and configure Linux capabilities once:</p>
+      <pre role="region" aria-labelledby="install-heading" tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/saifmukhtar/ghostlan/main/install.sh | sh
+ghostlan doctor</code></pre>
+      <p>Or install via Go 1.26+:</p>
+      <pre role="region" aria-label="Install with Go" tabindex="0"><code>go install github.com/saifmukhtar/ghostlan/cmd/ghostlan@latest
+sudo ghostlan setup</code></pre>
+    </section>
+
+    <section id="features" aria-labelledby="features-heading">
+      <h2 id="features-heading">Core Capabilities</h2>
+      <div class="grid">
+        <article class="card">
+          <h3>Network Isolation &amp; Netem</h3>
+          <p>Per-ghost Linux network namespaces connected over a dedicated bridge with <code>tc netem</code> latency, packet loss, jitter, and link up/down control.</p>
+        </article>
+        <article class="card">
+          <h3>Headless X11 &amp; GUI Control</h3>
+          <p>Per-ghost <code>Xvfb</code> displays with <code>xauth</code> and window manager support, screenshots, clicks, typing, MP4 screen recording, and motion detection.</p>
+        </article>
+        <article class="card">
+          <h3>Isolated PipeWire Audio</h3>
+          <p>Per-ghost PipeWire + WirePlumber null sinks (<code>ghostlan_sink</code>, <code>ghostlan_mic</code>) with zero host bleed and <code>volumedetect</code> silence checks.</p>
+        </article>
+        <article class="card">
+          <h3>Packet Capture &amp; Diagnostics</h3>
+          <p>Host-side <code>veth</code> packet capture into <code>.pcap</code> files, BPF-filtered <code>tcpdump</code> inspection, and <code>ghostlan doctor</code> pre-flight checks.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="mcp" aria-labelledby="mcp-heading">
+      <h2 id="mcp-heading">MCP Server for AI Agents</h2>
+      <p>
+        Run <code>ghostlan mcp</code> (stdio) or <code>ghostlan mcp --http 127.0.0.1:7331</code> to expose 24 tools—including lifecycle, process execution, log waiting, network shaping, packet capture, GUI screenshots/input, and audio checks—plus embedded documentation at <code>ghostlan://readme</code>.
+      </p>
+      <pre role="region" aria-labelledby="mcp-heading" tabindex="0"><code>ghostlan up demo --ghosts alice,bob --gui --audio-null
+ghostlan capture start demo alice /tmp/demo.pcap --duration 5
+ghostlan capture inspect /tmp/demo.pcap
+ghostlan down demo</code></pre>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p>ghostlan &middot; Dual-licensed under MIT and Apache-2.0</p>
+      <p>
+        <a href="https://github.com/saifmukhtar/ghostlan">Repository</a> &middot;
+        <a href="https://github.com/saifmukhtar/ghostlan/releases">Releases</a> &middot;
+        <a href="https://pkg.go.dev/github.com/saifmukhtar/ghostlan">pkg.go.dev</a>
+      </p>
+    </div>
+  </footer>
+</body>
+</html>
