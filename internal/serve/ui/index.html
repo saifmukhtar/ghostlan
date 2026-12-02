@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ghostlan serve</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1 id="lan-title">ghostlan serve</h1>
+      <span id="lan-meta" class="meta-pill">loading...</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="grid-btn" type="button" class="btn" hidden>All Ghosts</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="ghost-grid" class="grid" aria-live="polite"></div>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>

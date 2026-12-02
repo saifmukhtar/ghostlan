@@ -22,6 +22,7 @@ import (
 	"github.com/saifmukhtar/ghostlan/internal/media"
 	glnet "github.com/saifmukhtar/ghostlan/internal/net"
 	"github.com/saifmukhtar/ghostlan/internal/proc"
+	"github.com/saifmukhtar/ghostlan/internal/serve"
 	"github.com/saifmukhtar/ghostlan/internal/state"
 	"github.com/spf13/cobra"
 )
@@ -51,6 +52,7 @@ func main() {
 		captureCmd(),
 		guiCmd(),
 		audioCmd(),
+		serveCmd(),
 		mcpCmd(),
 		doctorCmd(),
 		docsCmd(),
@@ -1054,6 +1056,59 @@ func audioCmd() *cobra.Command {
 	checkCmd.Flags().BoolVar(&asJSON, "json", false, "output machine-readable JSON")
 
 	cmd.AddCommand(checkCmd)
+	return cmd
+}
+
+func serveCmd() *cobra.Command {
+	var port int
+	var fps int
+	cmd := &cobra.Command{
+		Use:   "serve <lan> [ghost]",
+		Short: "Serve a live localhost web viewer (video, audio, mouse/keyboard) for one or all GUI ghosts",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var targetLan, targetGhost string
+			if lanName != "" {
+				targetLan = lanName
+				if len(args) == 1 {
+					targetGhost = args[0]
+				} else if len(args) > 1 {
+					return fmt.Errorf("unexpected extra arguments: %v", args[1:])
+				}
+			} else {
+				targetLan = args[0]
+				if len(args) == 2 {
+					targetGhost = args[1]
+				}
+			}
+
+			s, err := state.Load(targetLan)
+			if err != nil {
+				return err
+			}
+			srv, err := serve.New(s, serve.Options{
+				LanName:   targetLan,
+				GhostName: targetGhost,
+				Port:      port,
+				FPS:       fps,
+			})
+			if err != nil {
+				return err
+			}
+
+			scope := "all ghosts"
+			if targetGhost != "" {
+				scope = targetGhost
+			}
+			fmt.Printf("serving ghostlan %q (%s) at http://%s\n", targetLan, scope, srv.ListenAddr())
+
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return srv.ListenAndServe(ctx)
+		},
+	}
+	cmd.Flags().IntVar(&port, "port", serve.DefaultPort, "localhost TCP port to bind")
+	cmd.Flags().IntVar(&fps, "fps", serve.DefaultFPS, "target capture framerate (1..30)")
 	return cmd
 }
 

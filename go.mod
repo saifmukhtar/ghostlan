@@ -3,6 +3,7 @@ module github.com/saifmukhtar/ghostlan
 go 1.26.0
 
 require (
+	github.com/coder/websocket v1.8.15
 	github.com/google/nftables v0.3.0
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/spf13/cobra v1.10.2

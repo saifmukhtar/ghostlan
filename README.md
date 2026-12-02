@@ -129,6 +129,7 @@ go build -o ghostlan ./cmd/ghostlan
 | `ghostlan gui key <lan> <ghost> <key> [--window id\|title]` | Send a key or combo (e.g., `Return`, `ctrl+s`, `Escape`). |
 | `ghostlan gui record <lan> <ghost> [out.mp4] [--duration 3]` | Record a short MP4 video (and audio if `--audio-null`) of the ghost's virtual screen (`ffmpeg`). |
 | `ghostlan gui motion <lan> <ghost> [--interval 500] [--json]` | Compare two spaced frames to verify video motion vs frozen screen. |
+| `ghostlan serve <lan> [ghost] [--port 7332] [--fps 15]` | Serve a live `127.0.0.1` web viewer (video, audio, mouse/keyboard) for all GUI ghosts or a single ghost (use `ssh -L 7332:127.0.0.1:7332 <host>` remotely). |
 
 ### Isolated Audio (`--audio-null`)
 | Command | What it does |
